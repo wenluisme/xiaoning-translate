@@ -69,6 +69,15 @@ Requires Windows 10 (1803 or later) or Windows 11.
 - Translations stream in as they are generated, and a request starts as soon as you hover a button, so the result is often ready when you click.
 - Drag the translation card by its header to move it.
 
+## iPhone keyboard (experimental, macOS only)
+
+`ios/` contains **小宁键盘**, an iPhone keyboard with the same actions (Translate · To English · Other languages · Polish) plus a 9-key Chinese pinyin keyboard and an English keyboard. Chinese input uses an offline dictionary, so typing never waits for the network; translation runs on your Mac.
+
+- **How it connects:** with `phoneServer = true` in `config.lua`, the Mac runs a small service (Hammerspoon + `tools/phone_gateway.py`) and opens a [Cloudflare quick tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/) (`cloudflared`; falls back to an SSH tunnel). The current address is published to a private GitHub gist via `gh`. Every request needs the pairing token (menu bar → 手机键盘配对).
+- **Build:** open `ios/XiaoNing.xcodeproj` in Xcode 16+ (iOS 16+). `ios/tools/build_lexicon.py` (needs `pip install jieba pypinyin`) rebuilds the pinyin dictionary; put extra words that should rank high in `ios/tools/boost_words.txt` (not committed).
+- **Install:** sign with your own Apple developer certificate. `ios/tools/sign_ipa.sh` re-signs a Release build with `ios-signing/cert.mobileprovision` and writes `ios/build/latest.json`, which the app reads to offer in-app updates.
+- The Mac must stay on and online for translation; the keyboard needs 「允许完全访问」 (Allow Full Access) for network and haptics.
+
 ## Add your company's terminology (optional)
 
 Copy `prompts/write.example.txt` and `prompts/read.example.txt` to `prompts/write.txt` and `prompts/read.txt`, and add a short company description, fixed translations for your product terms, and the tone you want. These files stay on your computer and are never committed.

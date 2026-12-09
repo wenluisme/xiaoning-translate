@@ -1403,14 +1403,267 @@ local function setupMenu()
       { title = "检查更新", fn = function() checkUpdate(true) end },
       { title = "划词工具条（⌃⌥T）", checked = toolbarEnabled, fn = toggleAutoIcon },
       { title = "截图翻译（⌃⌥S）", fn = readScreenshot },
+      { title = "-" },
+      { title = "手机键盘配对", fn = function() M.showPairing() end, disabled = not CFG.phoneServer },
     }
   end)
 end
 
+-- ---------------------------------------------------------------- phone server (for the iOS keyboard)
+-- The keyboard posts a job, then polls it (hs.httpserver answers synchronously, so streaming is done by polling).
+--   POST /v1/job   {"action":"read"|"write","text":"...","lang":"English"|null}  -> {"id":"..."}
+--   GET  /v1/job/<id>                                                       -> {"done":bool,"text":"...","error":...}
+--   GET  /v1/ping                                                           -> {"ok":true,"intercom":bool}
+-- Every request needs  Authorization: Bearer <phone token>  (see the 「译」 menu → 手机键盘).
+local PHONE_PORT = CFG.phonePort or 18765
+local phoneJobs, phoneSeq = {}, 0
+
+local function phoneToken()
+  local t = hs.settings.get("xiaoning.phoneToken")
+  if not t then
+    local b = {}
+    for i = 1, 24 do b[i] = string.format("%02x", math.random(0, 255)) end
+    t = table.concat(b)
+    hs.settings.set("xiaoning.phoneToken", t)
+  end
+  return t
+end
+
+local function jsonReply(code, obj)
+  return hs.json.encode(obj), code, { ["Content-Type"] = "application/json; charset=utf-8" }
+end
+
+-- Over-the-air install of the iPhone app (no cable): /dl/<secret>/ serves an install page, the manifest and the ipa.
+local IPA_FILE = DIR .. "/ios/build/小宁键盘.ipa"
+local function dlSecret()
+  local t = hs.settings.get("xiaoning.dlSecret")
+  if not t then
+    local b = {}
+    for i = 1, 12 do b[i] = string.format("%02x", math.random(0, 255)) end
+    t = table.concat(b)
+    hs.settings.set("xiaoning.dlSecret", t)
+  end
+  return t
+end
+local phoneURL -- set by the tunnel below
+
+local function installResponse(method, path)
+  local sec = dlSecret()
+  local rest = path:match("^/dl/" .. sec .. "/?([^?]*)")
+  if not rest or method ~= "GET" then return nil end
+  local base = (phoneURL or "") .. "/dl/" .. sec
+  if rest == "" or rest == "index.html" then
+    local link = "itms-services://?action=download-manifest&url=" .. hs.http.encodeForQuery(base .. "/manifest.plist")
+    local html = [[<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>安装小宁键盘</title>
+<style>body{font-family:-apple-system,"PingFang SC";background:#FAF9F5;color:#29261B;text-align:center;padding:48px 24px}
+a.btn{display:block;margin:28px auto;max-width:320px;background:#D97757;color:#fff;text-decoration:none;font-size:18px;padding:15px;border-radius:14px}
+p{color:#8A857A;font-size:15px;line-height:1.7}
+@media(prefers-color-scheme:dark){body{background:#1C1B19;color:#ECE9E1}p{color:#9C978C}}</style></head><body>
+<h2>小宁键盘</h2><a class="btn" href="]] .. link .. [[">安装</a>
+<p>请用 <b>Safari</b> 打开本页（微信里请点右上角 → 在 Safari 中打开）。<br>
+点「安装」后回到主屏幕，等图标出现。<br>
+如提示「无法安装」，说明这台手机不在证书登记的设备里。</p></body></html>]]
+    return html, 200, { ["Content-Type"] = "text/html; charset=utf-8" }
+  elseif rest == "manifest.plist" then
+    local plist = [[<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>items</key><array><dict>
+<key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>]] .. base .. [[/app.ipa</string></dict></array>
+<key>metadata</key><dict><key>bundle-identifier</key><string>]] .. (CFG.iosBundleId or "com.example.xiaoning") .. [[</string><key>bundle-version</key><string>1.0</string>
+<key>kind</key><string>software</string><key>title</key><string>小宁键盘</string></dict>
+</dict></array></dict></plist>]]
+    return plist, 200, { ["Content-Type"] = "text/xml; charset=utf-8" }
+  elseif rest == "app.ipa" then
+    local f = io.open(IPA_FILE, "rb")
+    if not f then return "no ipa", 404, {} end
+    local data = f:read("*a"); f:close()
+    return data, 200, { ["Content-Type"] = "application/octet-stream" }
+  end
+  return "not found", 404, {}
+end
+
+local function phoneHandler(method, path, headers, body)
+  local dl = { installResponse(method, path) }
+  if dl[1] then return table.unpack(dl) end
+  local auth = headers and (headers.Authorization or headers.authorization) or ""
+  if auth ~= "Bearer " .. phoneToken() then return jsonReply(401, { error = "unauthorized" }) end
+  -- forget old jobs
+  for id, j in pairs(phoneJobs) do if os.time() - j.at > 600 then phoneJobs[id] = nil end end
+  if path:match("^/v1/settings") then               -- keyboard settings set in the iPhone app, read by the keyboard
+    if method == "POST" then
+      local ok, v = pcall(hs.json.decode, body or "")
+      if ok and type(v) == "table" then hs.settings.set("xiaoning.phoneSettings", body) end
+      return jsonReply(200, { ok = ok })
+    end
+    local raw = hs.settings.get("xiaoning.phoneSettings")
+    return (raw or "{}"), 200, { ["Content-Type"] = "application/json; charset=utf-8" }
+  end
+  if method == "GET" and path:match("^/v1/app") then      -- newest iPhone app build, for the in-app update banner
+    local info = hs.json.read(DIR .. "/ios/build/latest.json") or {}
+    info.ipa = phoneURL and (phoneURL .. "/dl/" .. dlSecret() .. "/app.ipa?b=" .. tostring(info.build or 0)) or nil
+    return jsonReply(200, info)
+  end
+  if method == "GET" and path:match("^/v1/ping") then
+    return jsonReply(200, { ok = true, intercom = INTERCOM_TOKEN ~= nil, version = localVersion and localVersion() or nil })
+  end
+  if method == "POST" and path:match("^/v1/job") then
+    local ok, req = pcall(hs.json.decode, body or "")
+    if not ok or type(req) ~= "table" or type(req.text) ~= "string" or req.text:match("^%s*$") then
+      return jsonReply(400, { error = "bad request" })
+    end
+    local text = req.text:sub(1, 8000)
+    local key, r
+    if req.action == "read" then
+      key = readKey(text)
+      r = request(key, readSystem(), text, MODEL_READ)
+    elseif req.action == "write" then
+      local lang = (type(req.lang) == "string" and req.lang ~= "") and req.lang or nil
+      key = writeKey(lang, text)
+      r = request(key, writeSystem(lang), text)
+    elseif req.action == "pinyin" then
+      local py = text:lower():gsub("[^a-z']", ""):sub(1, 60)
+      key = "pinyin:" .. py
+      r = request(key, "You convert Hanyu Pinyin typed without tones into Simplified Chinese for a customer-support rep "
+        .. (CFG.pinyinHint and ("(" .. CFG.pinyinHint .. ") ") or "")
+        .. "Output up to 5 different conversions of the WHOLE input, most likely first, one per line, nothing else. "
+        .. "Every line must cover every syllable. If the input ends mid-syllable, guess the full syllable. No pinyin, no numbering.",
+        py, CFG.pinyinModel or MODEL_READ)
+    else
+      return jsonReply(400, { error = "unknown action" })
+    end
+    phoneSeq = phoneSeq + 1
+    local id = tostring(os.time()) .. "-" .. phoneSeq
+    phoneJobs[id] = { at = os.time(), r = r, key = key }
+    listen(r, nil, function() requests[key] = nil end)
+    return jsonReply(200, { id = id })
+  end
+  local id = method == "GET" and path:match("^/v1/job/([%w%-]+)")
+  if id then
+    local j = phoneJobs[id]
+    if not j then return jsonReply(404, { error = "no such job" }) end
+    return jsonReply(200, { done = j.r.done == true, text = j.r.text or "", error = j.r.err })
+  end
+  return jsonReply(404, { error = "not found" })
+end
+
+local function startPhoneServer()
+  if M.phoneServer then M.phoneServer:stop() end
+  M.phoneServer = hs.httpserver.new(false, false)
+  M.phoneServer:setInterface("localhost"):setPort(PHONE_PORT):setCallback(phoneHandler):start()
+end
+M.phoneToken = phoneToken
+
+-- Public address for the phone: an SSH reverse tunnel (localhost.run, nothing to install). Its address changes
+-- now and then, so the current one is published to a private GitHub gist the keyboard reads.
+local GH = CFG.ghPath or (HOME .. "/.local/bin/gh")
+
+local function publishURL(url)
+  local gist = hs.settings.get("xiaoning.phoneGist")
+  local args
+  if gist then
+    args = { "api", "-X", "PATCH", "gists/" .. gist, "-f", "files[xiaoning-mac.txt][content]=" .. url, "--jq", ".id" }
+  else
+    args = { "api", "-X", "POST", "gists", "-F", "public=false", "-f", "description=XiaoNing phone keyboard address",
+      "-f", "files[xiaoning-mac.txt][content]=" .. url, "--jq", ".id" }
+  end
+  hs.task.new(GH, function(code, out)
+    local id = out and out:match("([%w]+)%s*$")
+    if code == 0 and id and not gist then hs.settings.set("xiaoning.phoneGist", id) end
+    if DEBUG then print("[xiaoning] gist " .. tostring(code) .. " " .. tostring(out)) end
+  end, args):start()
+end
+
+-- streaming relay in front of the phone server (tools/phone_gateway.py): one round trip per translation
+local GATEWAY_PORT = PHONE_PORT + 1
+local function startGateway()
+  if M.gateway and M.gateway:isRunning() then return end
+  M.gateway = hs.task.new("/usr/bin/python3", function()
+    M.gateway = nil
+    later(5, startGateway)
+  end, { "-I", DIR .. "/tools/phone_gateway.py", tostring(GATEWAY_PORT), tostring(PHONE_PORT) })
+  M.gateway:start()
+end
+
+-- Public address: Cloudflare quick tunnel when cloudflared is installed (fast), else localhost.run over ssh.
+local CLOUDFLARED = CFG.cloudflared or "/opt/homebrew/bin/cloudflared"
+
+local function startTunnel()
+  if M.tunnel and M.tunnel:isRunning() then return end
+  local useCF = hs.fs.attributes(CLOUDFLARED) ~= nil
+  local buf, pending = "", nil
+  local cmd, args, pattern
+  if useCF then
+    cmd, pattern = CLOUDFLARED, "https://[%w%-]+%.trycloudflare%.com"
+    args = { "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://localhost:" .. GATEWAY_PORT }
+  else
+    cmd, pattern = "/usr/bin/ssh", "https://[%w%-%.]+%.lhr%.life"
+    args = { "-T", "-o", "StrictHostKeyChecking=accept-new", "-o", "ServerAliveInterval=30", "-o", "ExitOnForwardFailure=yes",
+             "-R", "80:localhost:" .. GATEWAY_PORT, "nokey@localhost.run" }
+  end
+  M.tunnel = hs.task.new(cmd, function()
+    M.tunnel = nil
+    later(3, startTunnel)                                    -- reconnect after a drop
+  end, function(_, out, err)
+    local scan = (buf:sub(-300) .. (out or "") .. (err or "")):gsub("\27%[[%d;]*m", "")
+    buf = scan:sub(-600)
+    for u in scan:gmatch(pattern) do pending = u end      -- newest address
+    -- cloudflared prints the address before the tunnel is ready: publish once it is registered
+    local ready = not useCF or scan:find("Registered tunnel connection") or (phoneURL ~= nil and pending ~= phoneURL and scan:find("Registered"))
+    if pending and pending ~= phoneURL and ready then
+      phoneURL = pending
+      later(3, function() publishURL(phoneURL) end)
+    end
+    return true
+  end, args)
+  M.tunnel:start()
+end
+
+-- watchdog: the quick tunnel sometimes stays "running" but stops forwarding (Cloudflare error 1033).
+-- Check the public address once a minute; after two failures restart it (new address gets published).
+local tunnelFails = 0
+local function checkTunnel()
+  if not phoneURL or not (M.tunnel and M.tunnel:isRunning()) then return end
+  hs.http.doAsyncRequest(phoneURL .. "/v1/ping", "GET", nil, { Authorization = "Bearer " .. phoneToken() }, function(status)
+    if status == 200 then tunnelFails = 0 return end
+    tunnelFails = tunnelFails + 1
+    if tunnelFails >= 2 then
+      tunnelFails = 0
+      if DEBUG then print("[xiaoning] tunnel unhealthy (" .. tostring(status) .. "), restarting") end
+      if M.tunnel then M.tunnel:terminate() end         -- termination callback starts a fresh one
+    end
+  end)
+end
+M.checkTunnel = checkTunnel
+
+-- pairing code for the keyboard: xnpair:<base64 {"discovery": gist API url, "token": ...}>
+local function pairingCode()
+  local gist = hs.settings.get("xiaoning.phoneGist")
+  if not gist then return nil end
+  local j = hs.json.encode({ discovery = "https://api.github.com/gists/" .. gist, token = phoneToken() })
+  return "xnpair:" .. hs.base64.encode(j)
+end
+
+local function showPairing()
+  local code = pairingCode()
+  if not code then
+    hs.alert.show("手机服务还在启动，稍等几秒再试", ALERT_STYLE)
+    return
+  end
+  hs.pasteboard.setContents(code)
+  hs.dialog.blockAlert("小宁键盘配对码已复制",
+    "1. 把配对码发到手机（微信文件传输助手 / AirDrop），在手机上复制它\n"
+      .. "2. 打开任意输入框，切换到小宁键盘，会自动连接（右上角绿点）\n\n"
+      .. "配对码相当于密码，不要发给别人。", "好", nil, "informational")
+end
+M.showPairing = showPairing
+M.phoneURL = function() return phoneURL end
+M.installLink = function() return phoneURL and (phoneURL .. "/dl/" .. dlSecret() .. "/") end
+
 function M.start()
   -- load extensions up front so nothing gets lazily loaded inside event callbacks
   local _ = { hs.canvas, hs.axuielement, hs.mouse, hs.eventtap, hs.window, hs.webview, hs.webview.usercontent, hs.drawing, hs.styledtext, hs.settings, hs.alert, hs.timer, hs.hotkey,
-    hs.pasteboard, hs.http, hs.json, hs.chooser, hs.task, hs.base64, hs.host, hs.screen, hs.application, hs.menubar, hs.urlevent, hs.dialog, hs.image }
+    hs.pasteboard, hs.http, hs.json, hs.chooser, hs.task, hs.base64, hs.host, hs.screen, hs.application, hs.menubar, hs.urlevent, hs.dialog, hs.image, hs.httpserver }
   hs.hotkey.bind({ "ctrl", "alt" }, "S", readScreenshot)
   hs.hotkey.bind({ "ctrl", "alt" }, "T", toggleAutoIcon)
   startAutoIcon()
@@ -1420,6 +1673,10 @@ function M.start()
     hs.alert.show("小宁翻译已更新到 " .. updated .. "\n点菜单栏「译」→ 版本，可看更新内容", ALERT_STYLE, hs.screen.mainScreen(), 6)
   end
   setupMenu()
+  if CFG.phoneServer then
+    startPhoneServer(); startGateway(); startTunnel()
+    M.tunnelWatch = hs.timer.doEvery(60, checkTunnel)
+  end
   -- learn from Intercom once a day (only when config.lua has intercomToken)
   if INTERCOM_TOKEN and hs.fs.attributes(DIR .. "/tools/intercom_sync.py") then
     local function sync()

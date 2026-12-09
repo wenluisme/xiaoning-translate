@@ -15,4 +15,8 @@ return {
   -- readModel = "claude-haiku-4-5", -- optional: separate model for translate popups
   timeout = 45,
   -- intercomToken = "...", -- optional (macOS): learn from your Intercom conversations, see README
+  -- phoneServer = true,            -- optional (macOS): serve the iPhone keyboard, see README
+  -- cloudflared = "/opt/homebrew/bin/cloudflared",
+  -- iosBundleId = "com.example.xiaoning", -- bundle id your iPhone app is signed with (for in-app updates)
+  -- pinyinHint = "words common in your work, e.g. 订单 发票 退款",
 }

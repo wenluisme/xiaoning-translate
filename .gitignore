@@ -13,3 +13,15 @@ error.log
 
 # Intercom sync output (customer conversations)
 data/
+ios-signing/
+ios-design/
+
+# iOS: build output, signing material, private word list
+ios/build/
+ios-signing/
+ios-design/
+ios/tools/boost_words.txt
+*.ipa
+*.mobileprovision
+*.p12
+*.keychain*
