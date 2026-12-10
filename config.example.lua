@@ -19,4 +19,5 @@ return {
   -- cloudflared = "/opt/homebrew/bin/cloudflared",
   -- iosBundleId = "com.example.xiaoning", -- bundle id your iPhone app is signed with (for in-app updates)
   -- pinyinHint = "words common in your work, e.g. 订单 发票 退款",
+  -- supportBot = "/path/to/your-support-bot", -- optional: folder with scripts/xiaoning-draft.mjs that drafts the suggested reply
 }

@@ -86,6 +86,8 @@ Copy `prompts/write.example.txt` and `prompts/read.example.txt` to `prompts/writ
 - When you translate a message in Intercom (open in Safari or Chrome), the suggested reply reads that conversation first, so it continues from where your team left off.
 - Once a day `tools/intercom_sync.py` pulls your recent conversations, keeps your teammates' real replies (`data/intercom-pairs.json`) and writes a short knowledge base (`prompts/knowledge.txt`). The most similar past answers are shown to Claude as examples, with emails, IPs and order numbers masked. All of this stays on your computer.
 
+**Use your own support bot for the suggested reply.** If your team already runs a support bot, set `supportBot` in `config.lua` to its folder. XiaoNing Translate then runs `scripts/xiaoning-draft.mjs` there (input: `{"message", "conversationId"}` as JSON on stdin; output: `{"action", "reply"}` as one JSON line) and shows that reply under 【建议回复】, with a Chinese translation; Claude only does the translation and the summary. That way the suggestion always follows the bot's latest rules.
+
 You can also give the suggested reply your team's real policies: copy `prompts/knowledge.example.txt` to `prompts/knowledge.txt` and write down how you answer common questions (refunds, replacements, technical limits…). Translate adds it to every request, so 【建议回复】 follows those rules instead of guessing.
 
 ## Troubleshooting
