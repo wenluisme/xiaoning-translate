@@ -901,37 +901,79 @@ local function isMostlyChinese(t)
   return all > 0 and cjk / all > 0.3
 end
 
-local function botDraft(text, convId, cb)
+-- The bot folder's draft server (scripts/xiaoning-draft-server.mjs) stays running and streams the reply.
+local DRAFT_PORT = CFG.draftPort or 18767
+local function startDraftServer()
+  if not SUPPORT_BOT or (M.draftServer and M.draftServer:isRunning()) then return end
+  local env = { HOME = HOME, PATH = "/usr/bin:/bin:/usr/sbin:/sbin" }
+  -- use the same Claude gateway as the translation (faster than the bot's own), if configured
+  local tok = authToken()
+  if tok and ENDPOINT then
+    env.XN_DRAFT_BASE_URL = ENDPOINT:gsub("/v1/messages$", "")
+    env.XN_DRAFT_API_KEY = tok
+    env.XN_DRAFT_MODEL = CFG.draftModel or MODEL_READ
+  end
+  M.draftServer = hs.task.new(NODE, function()
+    M.draftServer = nil
+    later(5, startDraftServer)
+  end, { SUPPORT_BOT .. "/scripts/xiaoning-draft-server.mjs", tostring(DRAFT_PORT) })
+  M.draftServer:setWorkingDirectory(SUPPORT_BOT)
+  M.draftServer:setEnvironment(env)
+  M.draftServer:start()
+end
+M.startDraftServer = startDraftServer
+
+-- streams the draft: onUpdate(d) is called as text arrives and once more when finished (d.done)
+local function botDraft(text, convId, onUpdate)
   local ck = (convId or "") .. "|" .. text
   local d = botDrafts[ck]
-  if d and (not d.done or os.time() - d.at < 600) then
-    if d.done then return cb(d) end
-    table.insert(d.waiters, cb); return
-  end
-  d = { done = false, at = os.time(), waiters = { cb } }
+  if d and d.done and os.time() - d.at < 600 then return onUpdate(d) end
+  if d and not d.done then table.insert(d.waiters, onUpdate); if d.reply then onUpdate(d) end; return end
+  d = { done = false, at = os.time(), waiters = { onUpdate } }
   botDrafts[ck] = d
+  local function notify() for _, w in ipairs(d.waiters) do w(d) end end
   local function finish()
     d.done, d.at = true, os.time()
-    for _, w in ipairs(d.waiters) do w(d) end
-    d.waiters = {}
+    notify(); d.waiters = {}
   end
-  local t = hs.task.new(NODE, function(code, out, err)
-    local last = ""
-    for line in (out or ""):gmatch("[^\n]+") do if line:match("^%s*{") then last = line end end
-    local ok, r = pcall(hs.json.decode, last)
-    if not ok or type(r) ~= "table" or (r.reply or "") == "" then
-      d.err = "Intercom bot 没有给出建议（" .. tostring(code) .. "）"
-      if DEBUG then print("[xiaoning] bot draft failed: " .. tostring(err)) end
-      return finish()
+  local function addChinese()
+    if not d.reply or isMostlyChinese(d.reply) then return finish() end
+    local zk = "zh:" .. d.reply
+    local zr = request(zk, "Translate the text into natural Simplified Chinese. Output only the translation.", d.reply, MODEL_READ)
+    listen(zr, function(t) d.zh = t; notify() end, function(zh) requests[zk] = nil; d.zh = zh; finish() end)
+  end
+  local body = hs.json.encode({ message = text, conversationId = convId })
+  local tmp = os.tmpname()
+  local f = io.open(tmp, "w"); f:write(body); f:close()
+  local buf = ""
+  local function feed(out)
+    buf = buf .. (out or "")
+    for line in buf:gmatch("([^\n]*)\n") do
+      local ok, m = pcall(hs.json.decode, line)
+      if ok and type(m) == "table" and not d.final then
+        if m.text and m.text ~= "" then d.reply = m.text end
+        if m.done then
+          d.final = true
+          if m.error then
+            d.err = m.error:find("No available accounts") and "Claude 线路暂时没有可用账号，稍后再点一次「翻译」"
+              or m.error:find("slow") and "Claude 线路太慢没有响应，稍后再点一次「翻译」" or ("Intercom bot 出错：" .. m.error:sub(1, 80))
+            finish()
+          else d.action = m.action; d.reply = (m.text and m.text ~= "") and m.text or d.reply; addChinese() end
+        elseif m.text then notify() end
+      end
     end
-    d.reply, d.action = (r.reply:gsub("%*%*", "")), r.action
-    if isMostlyChinese(d.reply) then return finish() end
-    local zr = request("zh:" .. d.reply, "Translate the text into natural Simplified Chinese. Output only the translation.", d.reply, MODEL_READ)
-    listen(zr, nil, function(zh) requests["zh:" .. d.reply] = nil; d.zh = zh; finish() end)
-  end, { SUPPORT_BOT .. "/scripts/xiaoning-draft.mjs" })
-  t:setWorkingDirectory(SUPPORT_BOT)
-  t:setInput(hs.json.encode({ message = text, conversationId = convId }))
-  if not t:start() then d.err = "无法启动 Intercom bot"; finish() end
+    buf = buf:match("[^\n]*$") or ""
+  end
+  local t = hs.task.new("/usr/bin/curl", function(_, out)
+    os.remove(tmp)
+    feed((out or "") .. "\n")            -- the last chunk arrives here, not in the stream callback
+    if not d.done and not d.final then
+      d.err = d.err or "Intercom bot 没有给出建议"
+      finish()
+    end
+  end, function(_, out) feed(out); return true end,
+  { "-sN", "-m", "90", "-X", "POST", "http://127.0.0.1:" .. DRAFT_PORT .. "/draft", "--data-binary", "@" .. tmp })
+  if not t:start() then d.err = "无法连接 Intercom bot"; finish() end
 end
 
 local combos = {}
@@ -945,7 +987,7 @@ local function combinedRead(key, text, convId)
   local bot, baseDone = nil, false
   local function render()
     local tail
-    if not bot then
+    if not bot or (not bot.reply and not bot.err) then
       tail = "【建议回复】\n（正在按 Intercom bot 的最新规则生成…）"
     elseif bot.err then
       tail = "【建议回复】\n（" .. bot.err .. "）"
@@ -954,7 +996,7 @@ local function combinedRead(key, text, convId)
         .. (bot.action == "handoff" and "\n（bot 判断这条需要人工处理）" or "")
     end
     c.text = (base.text or ""):gsub("%s+$", "") .. "\n\n" .. tail
-    local finished = baseDone and bot ~= nil
+    local finished = baseDone and bot ~= nil and bot.done
     for _, l in ipairs(c.listeners) do if l.onDelta and not finished then l.onDelta(c.text) end end
     if finished and not c.done then
       c.done, c.err = true, (base.err and (base.text or "") == "") and base.err or nil
@@ -1771,6 +1813,7 @@ function M.start()
     hs.alert.show("小宁翻译已更新到 " .. updated .. "\n点菜单栏「译」→ 版本，可看更新内容", ALERT_STYLE, hs.screen.mainScreen(), 6)
   end
   setupMenu()
+  startDraftServer()
   if CFG.phoneServer then
     startPhoneServer(); startGateway(); startTunnel()
     M.tunnelWatch = hs.timer.doEvery(60, checkTunnel)
