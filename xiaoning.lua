@@ -1800,6 +1800,20 @@ M.showPairing = showPairing
 M.phoneURL = function() return phoneURL end
 M.installLink = function() return phoneURL and (phoneURL .. "/dl/" .. dlSecret() .. "/") end
 
+-- Browsers build the accessibility tree of web pages only when an assistive app asks for it. Since Safari 27.2
+-- that no longer happens by itself, so every element under the mouse came back nil and input boxes on web pages
+-- (Intercom, mail) were treated as read-only. Ask for it explicitly whenever a browser is started or activated.
+local AX_BROWSERS = { ["com.apple.Safari"] = true, ["com.google.Chrome"] = true, ["com.microsoft.edgemac"] = true,
+  ["com.brave.Browser"] = true, ["company.thebrowser.Browser"] = true, ["com.apple.SafariTechnologyPreview"] = true }
+local function enableWebAX(app)
+  if not app or not AX_BROWSERS[app:bundleID() or ""] then return end
+  pcall(function()
+    local ax = hs.axuielement.applicationElement(app)
+    ax:setAttributeValue("AXManualAccessibility", true)
+    ax:setAttributeValue("AXEnhancedUserInterface", true)
+  end)
+end
+
 function M.start()
   -- load extensions up front so nothing gets lazily loaded inside event callbacks
   local _ = { hs.canvas, hs.axuielement, hs.mouse, hs.eventtap, hs.window, hs.webview, hs.webview.usercontent, hs.drawing, hs.styledtext, hs.settings, hs.alert, hs.timer, hs.hotkey,
@@ -1814,6 +1828,10 @@ function M.start()
   end
   setupMenu()
   startDraftServer()
+  for bid in pairs(AX_BROWSERS) do enableWebAX(hs.application.get(bid)) end
+  M.axWatcher = hs.application.watcher.new(function(_, ev, app)
+    if ev == hs.application.watcher.activated or ev == hs.application.watcher.launched then enableWebAX(app) end
+  end):start()
   if CFG.phoneServer then
     startPhoneServer(); startGateway(); startTunnel()
     M.tunnelWatch = hs.timer.doEvery(60, checkTunnel)
