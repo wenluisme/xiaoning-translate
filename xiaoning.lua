@@ -995,17 +995,33 @@ local function combinedRead(key, text, convId)
       tail = "【建议回复】\n" .. bot.reply .. (bot.zh and ("\n（中文：" .. bot.zh .. "）") or "")
         .. (bot.action == "handoff" and "\n（bot 判断这条需要人工处理）" or "")
     end
-    c.text = (base.text or ""):gsub("%s+$", "") .. "\n\n" .. tail
+    local head = (base.text or ""):gsub("%s+$", "")
+    if baseDone and head == "" then
+      head = "【译文】\n（翻译这一步出错了：" .. tostring(base.err or "Claude 线路没有返回内容") .. "。请再点一次「翻译」）"
+    end
+    c.text = head .. "\n\n" .. tail
     local finished = baseDone and bot ~= nil and bot.done
     for _, l in ipairs(c.listeners) do if l.onDelta and not finished then l.onDelta(c.text) end end
     if finished and not c.done then
-      c.done, c.err = true, (base.err and (base.text or "") == "") and base.err or nil
+      c.done, c.err = true, nil
       for _, l in ipairs(c.listeners) do l.onDone(c.err and nil or c.text, c.err) end
       c.listeners = {}
       later(600, function() combos[key] = nil end)
     end
   end
-  listen(base, function() render() end, function() baseDone = true; render() end)
+  -- the translation request failed (gateway hiccup): retry once before showing an error
+  local retried = false
+  local function onBaseDone()
+    if (base.text or "") == "" and not retried then
+      retried = true
+      requests[key] = nil
+      base = request(key, readSystem(), text, MODEL_READ)
+      listen(base, function() render() end, onBaseDone)
+      return
+    end
+    baseDone = true; render()
+  end
+  listen(base, function() render() end, onBaseDone)
   botDraft(text, convId, function(d) bot = d; render() end)
   return c
 end
