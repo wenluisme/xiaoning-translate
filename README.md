@@ -104,7 +104,7 @@ You can also give the suggested reply your team's real policies: copy `prompts/k
 - Both call the Anthropic Messages API (or any compatible gateway) with streaming, and share the prompts in `prompts/`.
 - Settings: `config.lua` on macOS (`endpoint`, `apiKey`, `model`, or `useClaudeCodeSettings = true` to reuse Claude Code's token — see `config.example.lua`); `config.ini` on Windows.
 - Input box detection: macOS checks whether the accessibility element under the mouse is a text input; Windows checks whether there is a text caret at the end of the selection. The selected text is read through the accessibility API where possible, otherwise via a silent copy that restores your clipboard.
-- With Sonnet 5.x the request uses `thinking: between_tools`, so plain translation skips the thinking step (about 1.5–2 s faster).
+- Requests ask the model for as little thinking as possible, to keep translation fast. Model versions accept different settings for this, so if one is rejected the next is tried automatically and the one that works is remembered.
 - Every push runs the Windows checks on a GitHub Windows runner (syntax, core logic, streaming against a mock API, installer): `.github/workflows/windows-check.yml`.
 
 ## License

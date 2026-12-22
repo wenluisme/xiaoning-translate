@@ -45,6 +45,8 @@ global ENDPOINT := CfgRead("api", "endpoint", "https://api.anthropic.com/v1/mess
 global API_KEY := CfgRead("api", "apiKey", "")
 global MODEL := CfgRead("api", "model", "claude-sonnet-5-5")
 global THINKING := CfgRead("api", "thinking", "")
+global THINKING_MODES := ["adaptive", "between_tools", "default"]
+global thinkingMode := FirstThinkingMode()
 global TIMEOUT := Integer(CfgRead("api", "timeout", "45"))
 
 global LANGUAGES := [
@@ -186,18 +188,34 @@ JsonUnescape(s) {
   return out
 }
 
-; Sonnet/Opus 5.x think before answering by default; "between_tools" skips that for plain translation.
-BuildBody(system, contentJson, stream) {
-  th := THINKING
-  if (th = "" && (InStr(MODEL, "sonnet") || InStr(MODEL, "opus")))
-    th := "between_tools"
-  body := '{"model":' JsonStr(MODEL) ',"max_tokens":2048,"system":' JsonStr(system)
+; Sonnet/Opus think before answering by default; for plain translation that only adds delay. How to ask for less
+; thinking differs per model version (and a gateway can swap the model behind the same name), so when one form is
+; rejected with a 400 the next is tried, and the one that works is remembered.
+BuildBody(system, contentJson, stream, modeIdx := 0) {
+  th := "default"
+  if (InStr(MODEL, "sonnet") || InStr(MODEL, "opus"))
+    th := THINKING_MODES[modeIdx ? modeIdx : thinkingMode]
+  body := '{"model":' JsonStr(MODEL) ',"max_tokens":4096,"system":' JsonStr(system)
     . ',"messages":[{"role":"user","content":' contentJson '}]'
   if stream
     body .= ',"stream":true'
-  if (th != "" && th != "default")
+  if (th != "default")
     body .= ',"thinking":{"type":' JsonStr(th) '}'
+  if (th = "adaptive")
+    body .= ',"output_config":{"effort":"low"}'
   return body "}"
+}
+
+; an explicit thinking= in config.ini is tried first
+FirstThinkingMode() {
+  for i, m in THINKING_MODES
+    if (m = THINKING)
+      return i
+  return 1
+}
+
+ThinkingRejected(raw) {
+  return InStr(raw, "invalid_request_error") && (InStr(raw, "thinking") || InStr(raw, "output_config") || InStr(raw, "effort"))
 }
 
 ; Parse server-sent events. Returns {text, err, consumed}: text deltas joined, first error message, chars consumed.
@@ -232,6 +250,12 @@ class Req {
   __New(key, system, contentJson) {
     this.key := key, this.text := "", this.done := false, this.err := "", this.listeners := []
     this.consumed := 0, this.acc := "", this.pid := 0
+    this.system := system, this.contentJson := contentJson, this.tries := 1, this.mode := thinkingMode
+    this.Start()
+  }
+
+  Start() {
+    system := this.system, contentJson := this.contentJson
     id := A_TickCount "_" Random(1000, 99999)
     this.bodyFile := TMP "\" id ".json"
     this.hdrFile := TMP "\" id ".hdr"
@@ -241,7 +265,7 @@ class Req {
       this.Finish("", "读取配置失败：没有 API Key（右键托盘图标 → 打开配置文件填写 apiKey），或缺少提示词文件")
       return
     }
-    FileAppend(BuildBody(system, contentJson, true), this.bodyFile, "UTF-8-RAW")
+    FileAppend(BuildBody(system, contentJson, true, this.mode), this.bodyFile, "UTF-8-RAW")
     ; headers in a file so the key doesn't show up in the process list
     FileAppend("content-type: application/json`nx-api-key: " API_KEY "`nanthropic-version: 2023-06-01`n", this.hdrFile, "UTF-8-RAW")
     cmd := 'curl.exe -sS -N --max-time ' TIMEOUT ' "' ENDPOINT '" -H "@' this.hdrFile '" --data-binary "@' this.bodyFile
@@ -253,11 +277,13 @@ class Req {
       this.Finish("", "无法启动 curl：" e.Message)
       return
     }
-    this.timer := ObjBindMethod(this, "Poll")
+    if !this.HasOwnProp("timer")
+      this.timer := ObjBindMethod(this, "Poll")
     SetTimer(this.timer, 80)
   }
 
   Poll() {
+    global thinkingMode
     if this.done
       return
     alive := ProcessExist(this.pid)
@@ -279,7 +305,14 @@ class Req {
     if !alive {
       t := Trim(this.text, " `t`r`n")
       if (t != "") {
+        thinkingMode := this.mode
         this.Finish(t, "")
+      } else if (this.tries < THINKING_MODES.Length && ThinkingRejected(raw)) {
+        SetTimer(this.timer, 0)
+        this.Cleanup()
+        this.tries += 1
+        this.mode := Mod(this.mode, THINKING_MODES.Length) + 1
+        this.Start()
       } else {
         e := ""
         try e := FileRead(this.errFile, "UTF-8")
@@ -1104,7 +1137,11 @@ SelfTest(mockUrl) {
   check("error body", ErrorFromBody('{"error":{"message":"No available accounts"}}'), "No available accounts")
   global MODEL := "claude-sonnet-5-5", THINKING := ""
   body := BuildBody("sys", JsonStr("hi"), true)
-  check("body thinking", InStr(body, '"thinking":{"type":"between_tools"}') > 0, true)
+  check("body thinking", InStr(body, '"thinking":{"type":"adaptive"},"output_config":{"effort":"low"}') > 0, true)
+  check("body thinking old", InStr(BuildBody("sys", JsonStr("hi"), true, 2), '"thinking":{"type":"between_tools"}') > 0, true)
+  check("body thinking none", InStr(BuildBody("sys", JsonStr("hi"), true, 3), "thinking"), 0)
+  check("thinking rejected", !!ThinkingRejected('{"error":{"type":"invalid_request_error","message":"\"thinking.type.between_tools\" is not supported"}}'), true)
+  check("other error", !!ThinkingRejected('{"error":{"type":"api_error","message":"No available accounts"}}'), false)
   check("body stream", InStr(body, '"stream":true') > 0, true)
   check("worth url", WorthShowing("https://example.com/x"), false)
   check("worth ip", WorthShowing("1.2.3.4:5555"), false)
@@ -1153,6 +1190,16 @@ SelfTest(mockUrl) {
     check("stream result", result, "你好，世界！`nLine 2")
     check("stream error", errMsg, "")
     check("stream deltas", deltas >= 2, true)
+    check("fell back to the old form", THINKING_MODES[thinkingMode], "between_tools")
+    ; the gateway switches to a newer model: the remembered form is rejected, the new one is found again
+    finished := false, result := "", errMsg := ""
+    r1 := Request("t1b", "system prompt", JsonStr("new model"))
+    Listen(r1, onD, onF)
+    start := A_TickCount
+    while (!finished && A_TickCount - start < 20000)
+      Sleep(50)
+    check("new model result", result, "你好，世界！`nLine 2")
+    check("new model error", errMsg, "")
     ; error path
     finished := false
     r2 := Request("t2", "system prompt", JsonStr("error please"))

@@ -214,19 +214,39 @@ local function grabText(selectAllIfEmpty)
   return text, saved, selectedAll
 end
 
--- Sonnet/Opus 5.x think before answering by default; for plain translation that only adds delay.
--- "between_tools" skips thinking when no tools are involved (≈1.5–2 s faster to the first word).
-local function requestBody(system, content, stream, model)
+-- Sonnet/Opus think before answering by default; for plain translation that only adds delay. How to ask for
+-- less thinking differs per model version (and a gateway can swap the model behind the same name), so when one
+-- form is rejected with a 400 the next is tried, and the one that works is remembered.
+local THINKING_MODES = { "adaptive", "between_tools", "default" }
+local thinkingMode = 1
+if CFG.thinking then
+  for i, m in ipairs(THINKING_MODES) do if m == CFG.thinking then thinkingMode = i end end
+end
+
+local function thinkingRejected(raw)
+  return raw:find("invalid_request_error", 1, true) ~= nil
+    and (raw:find("thinking", 1, true) or raw:find("output_config", 1, true) or raw:find("effort", 1, true)) ~= nil
+end
+
+local function errorMessage(raw)
+  local ok, d = pcall(hs.json.decode, raw)
+  local m = ok and type(d) == "table" and type(d.error) == "table" and d.error.message
+  return m or raw:match('"message"%s*:%s*"([^"]+)"') or raw
+end
+
+local function requestBody(system, content, stream, model, mode)
   local body = {
     model = model or MODEL_WRITE,
-    max_tokens = 2048,
+    max_tokens = 4096,
     system = system,
     messages = { { role = "user", content = content } },
     stream = stream or nil,
   }
-  local thinking = CFG.thinking
-  if thinking == nil and (body.model:find("sonnet") or body.model:find("opus")) then thinking = "between_tools" end
-  if thinking and thinking ~= "default" then body.thinking = { type = thinking } end
+  local thinking = THINKING_MODES[mode or thinkingMode]
+  if body.model:find("sonnet") or body.model:find("opus") then
+    if thinking ~= "default" then body.thinking = { type = thinking } end
+    if thinking == "adaptive" then body.output_config = { effort = "low" } end
+  end
   return hs.json.encode(body)
 end
 
@@ -249,9 +269,16 @@ local function callClaude(system, content, callback)
     finished = true
     callback(nil, "超时了：Claude 没有响应，请检查网络或 config.lua 里的 endpoint")
   end)
-  hs.http.asyncPost(ENDPOINT, requestBody(system, content, false, MODEL_READ), headers, function(status, respBody)
+  local tries, mode = 1, thinkingMode
+  local function onReply(status, respBody)
     if finished then return end
+    if status == 400 and tries < #THINKING_MODES and thinkingRejected(respBody or "") then
+      tries, mode = tries + 1, mode % #THINKING_MODES + 1
+      hs.http.asyncPost(ENDPOINT, requestBody(system, content, false, MODEL_READ, mode), headers, onReply)
+      return
+    end
     finished = true
+    if status == 200 then thinkingMode = mode end
     cancel(watchdog)
     if status == 200 then
       local ok, data = pcall(hs.json.decode, respBody)
@@ -264,8 +291,9 @@ local function callClaude(system, content, callback)
         if result ~= "" then callback(result, nil) return end
       end
     end
-    callback(nil, "出错了（" .. tostring(status) .. "）：" .. tostring(respBody or ""):sub(1, 160))
-  end)
+    callback(nil, "出错了（" .. tostring(status) .. "）：" .. errorMessage(tostring(respBody or "")):sub(1, 160))
+  end
+  hs.http.asyncPost(ENDPOINT, requestBody(system, content, false, MODEL_READ, mode), headers, onReply)
 end
 
 -- Streaming call through curl; onDelta(fullTextSoFar), onDone(text or nil, err or nil).
@@ -281,23 +309,11 @@ local function streamClaude(system, content, onDelta, onDone, model)
     log("  stream done ok=" .. tostring(result ~= nil) .. " err=" .. tostring(err))
     onDone(result, err)
   end
-  local bodyFile = os.tmpname()
-  local bf = io.open(bodyFile, "w")
-  bf:write(requestBody(system, content, true, model))
-  bf:close()
-  local task
-  task = hs.task.new("/usr/bin/curl", function(code, stdout, stderr)
-    liveTasks[task] = nil
-    os.remove(bodyFile)
-    if finished then return end
-    local t = text:gsub("^%s+", ""):gsub("%s+$", "")
-    if t ~= "" then finish(t, nil) return end
-    local msg = raw:match('"message"%s*:%s*"([^"]+)"') or (stderr ~= "" and stderr) or raw
-    finish(nil, "出错了（curl " .. tostring(code) .. "）：" .. tostring(msg):sub(1, 160))
-  end, function(_, stdout, _)
-    if finished then return false end
-    raw = (raw .. (stdout or "")):sub(-2000)
-    buffer = buffer .. (stdout or "")
+  local bodyFile, task
+  local tries, mode = 1, thinkingMode
+  local function feed(chunk)
+    raw = (raw .. chunk):sub(-2000)
+    buffer = buffer .. chunk
     while true do
       local nl = buffer:find("\n", 1, true)
       if not nl then break end
@@ -316,6 +332,33 @@ local function streamClaude(system, content, onDelta, onDone, model)
         end
       end
     end
+  end
+  local function attempt()
+  bodyFile = os.tmpname()
+  local bf = io.open(bodyFile, "w")
+  bf:write(requestBody(system, content, true, model, mode))
+  bf:close()
+  local this
+  this = hs.task.new("/usr/bin/curl", function(code, stdout, stderr)
+    liveTasks[this] = nil
+    os.remove(bodyFile)
+    if finished then return end
+    if stdout and stdout ~= "" then feed(stdout) end      -- the last chunk can arrive here
+    if finished then return end
+    if text == "" and tries < #THINKING_MODES and thinkingRejected(raw) then
+      tries, mode = tries + 1, mode % #THINKING_MODES + 1
+      buffer, raw = "", ""
+      attempt()
+      return
+    end
+    if text ~= "" then thinkingMode = mode end
+    local t = text:gsub("^%s+", ""):gsub("%s+$", "")
+    if t ~= "" then finish(t, nil) return end
+    local msg = (raw ~= "" and errorMessage(raw)) or (stderr ~= "" and stderr) or ("curl " .. tostring(code))
+    finish(nil, "出错了：" .. tostring(msg):sub(1, 160))
+  end, function(_, stdout, _)
+    if finished then return false end
+    feed(stdout or "")
     return true
   end, {
     "-sS", "-N", "--max-time", tostring(TIMEOUT), ENDPOINT,
@@ -324,8 +367,11 @@ local function streamClaude(system, content, onDelta, onDone, model)
     "-H", "anthropic-version: 2023-06-01",
     "--data-binary", "@" .. bodyFile,
   })
-  liveTasks[task] = true
-  task:start()
+  task = this
+  liveTasks[this] = true
+  this:start()
+  end
+  attempt()
   return { cancel = function()
     log("  stream cancelled")
     finished = true
